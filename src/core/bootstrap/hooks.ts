@@ -264,8 +264,31 @@ function isForeignGbrainMarked(entry: unknown, marker: string): boolean {
   return typeof v === 'string' && v !== marker;
 }
 
-function regexEscape(value: string): string {
-  return value.replace(/[.*+?^$()|[\]\\]/g, '\\$&');
+function tokenizeLegacyHookCommand(command: string): string[] | null {
+  const tokens: string[] = [];
+  let token = '';
+  let quote: "'" | '"' | null = null;
+  let escaped = false;
+  const flush = () => {
+    if (token.length > 0) tokens.push(token);
+    token = '';
+  };
+
+  for (const char of command) {
+    if (escaped) { token += char; escaped = false; continue; }
+    if (char === '\\' && quote !== "'") { escaped = true; continue; }
+    if (quote) {
+      if (char === quote) quote = null;
+      else token += char;
+      continue;
+    }
+    if (char === "'" || char === '"') { quote = char; continue; }
+    if (/\s/.test(char)) { flush(); continue; }
+    token += char;
+  }
+  if (quote || escaped) return null;
+  flush();
+  return tokens;
 }
 
 /** Strict legacy-adoption predicate: one plain command only, with matching
@@ -278,16 +301,19 @@ export function isAdoptableLegacyHookCommand(
 ): boolean {
   if (/[;&|]/.test(command) || command.includes('$(') || command.includes(String.fromCharCode(96))) return false;
   if (/[\n\r\0]/.test(command)) return false;
-  const source = regexEscape(sourceId);
-  if (!new RegExp('(?:^|\\s)GBRAIN_SOURCE=(?:[\"\']?)' + source + '(?:[\"\']?)(?=\\s|$)').test(command)) return false;
-  const harnessMatch = /(?:^|\s)GBRAIN_HARNESS=(?:["']?)([^"'\s]+)(?:["']?)(?=\s|$)/.exec(command);
+  const tokens = tokenizeLegacyHookCommand(command);
+  if (!tokens || !tokens.includes('GBRAIN_SOURCE=' + sourceId)) return false;
+  const harnessToken = tokens.find((token) => token.startsWith('GBRAIN_HARNESS='));
   // Historical Claude hooks predate explicit harness attribution; Claude is
   // the runtime default, so that one missing-value shape is safe to adopt.
-  if (harnessMatch ? harnessMatch[1] !== harness : harness !== 'claude-code') return false;
-  const subcommand = regexEscape(CLAUDE_HOOK_SUBCOMMAND[event]);
-  const sourceCli = '(?:\'[^\']*/src/cli\\.ts\'|\"[^\"]*/src/cli\\.ts\"|/[^\\s\'\"]*/src/cli\\.ts)';
-  const absoluteBin = '(?:\'[^\']*/gbrain\'|\"[^\"]*/gbrain\"|/[^\\s\'\"]*/gbrain)';
-  return new RegExp('(?:' + sourceCli + '|' + absoluteBin + ')\\s+hook\\s+' + subcommand + '(?:\\s|$)').test(command);
+  if (harnessToken ? harnessToken !== 'GBRAIN_HARNESS=' + harness : harness !== 'claude-code') return false;
+  const subcommand = CLAUDE_HOOK_SUBCOMMAND[event];
+  const hookStarts = tokens.filter((executable, index) => {
+    const isGbrain = executable === 'gbrain' || executable.endsWith('/gbrain');
+    const isSourceCli = executable.startsWith('/') && executable.endsWith('/src/cli.ts');
+    return (isGbrain || isSourceCli) && tokens[index + 1] === 'hook' && tokens[index + 2] === subcommand;
+  });
+  return hookStarts.length === 1;
 }
 
 function stripLegacyEntries(

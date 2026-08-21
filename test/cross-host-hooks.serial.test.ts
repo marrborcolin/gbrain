@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { crossHostHookTargets, installCrossHostHook } from '../src/core/bootstrap/cross-host-hooks.ts';
 import { runBootstrap } from '../src/commands/bootstrap.ts';
+import { isAdoptableLegacyHookCommand } from '../src/core/bootstrap/hooks.ts';
 import { CROSS_HOST_HOOK_HARNESSES, GBRAIN_MULTI_HOST_HOOK_MARKER_VALUE } from '../src/core/bootstrap/host-specs.ts';
 import { TRAECLI_HOOK_BLOCK_BEGIN } from '../src/core/bootstrap/traecli-hooks-toml.ts';
 
@@ -51,6 +52,15 @@ function ownedCount(path: string, event: string): number {
 }
 
 describe('cross-host lifecycle hook repair', () => {
+  test('legacy adoption tokenizes quoted commands and requires exact source, harness, and event', () => {
+    const command = legacy('traecli', 'user-prompt');
+    expect(isAdoptableLegacyHookCommand(command, 'UserPromptSubmit', 'traecli', 'default')).toBe(true);
+    expect(isAdoptableLegacyHookCommand(command, 'SessionStart', 'traecli', 'default')).toBe(false);
+    expect(isAdoptableLegacyHookCommand(command, 'UserPromptSubmit', 'codex', 'default')).toBe(false);
+    expect(isAdoptableLegacyHookCommand(command, 'UserPromptSubmit', 'traecli', 'fault')).toBe(false);
+    expect(isAdoptableLegacyHookCommand(command + ' && foreign.sh', 'UserPromptSubmit', 'traecli', 'default')).toBe(false);
+  });
+
   test('all resolves five hosts and dry-run writes no target file', () => {
     setup();
     const targets = crossHostHookTargets('all', root!);
