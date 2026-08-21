@@ -29,6 +29,7 @@ import {
 import { pushStatusPathForRoot } from '../src/core/workspace-push.ts';
 import {
   ensureIpcSecret,
+  resolveIpcRuntimeDirForConfig,
   resolveSocketPath,
   startResolveIpcServer,
   type TurnContextRequest,
@@ -38,6 +39,7 @@ import { writeReceipt } from '../src/core/bootstrap/format.ts';
 import type { RepoReceipt } from '../src/core/bootstrap/repo.ts';
 
 const FIXTURE = join(import.meta.dir, 'fixtures', 'conversation-formats', 'claude-code.jsonl');
+const TRAECLI_FIXTURE = join(import.meta.dir, 'fixtures', 'conversation-formats', 'traecli-rollout.jsonl');
 const ENV_KEYS = [
   'GBRAIN_HOME', 'DATABASE_URL', 'GBRAIN_DATABASE_URL', 'GBRAIN_SOURCE', 'GBRAIN_HOOKS',
   // stop-push [D3/D17/D20] + banner [D5] + cloud detection knobs
@@ -71,11 +73,16 @@ afterEach(() => {
   rmSync(tmp, { recursive: true, force: true });
 });
 
-const home = () => join(tmp, '.gbrain');
+const home = () => join(process.env.GBRAIN_HOME ?? tmp, '.gbrain');
 
 function writePgliteConfig(dataDir: string): void {
   mkdirSync(home(), { recursive: true });
   writeFileSync(join(home(), 'config.json'), JSON.stringify({ engine: 'pglite', database_path: dataDir }));
+}
+
+function writePostgresConfig(databaseUrl: string): void {
+  mkdirSync(home(), { recursive: true });
+  writeFileSync(join(home(), 'config.json'), JSON.stringify({ engine: 'postgres', database_url: databaseUrl }));
 }
 
 function collectStdout(): { io: { write: (s: string) => void }; get: () => string } {
@@ -244,7 +251,75 @@ describe('user-prompt', () => {
     const hb = await lastHeartbeat();
     expect(hb?.event).toBe('user-prompt');
     expect(hb?.outcome).toBe('degraded');
-    expect(hb?.reason).toBe('no_pglite_path');
+    expect(hb?.reason).toBe('no_ipc_path');
+  });
+
+  test('TraeCLI parses its rollout transcript and sends history plus the current prompt', async () => {
+    const shortHome = mkdtempSync('/tmp/gb-hk-ta-');
+    process.env.GBRAIN_HOME = shortHome;
+    const databaseUrl = 'postgresql://example.invalid/brain';
+    process.env.GBRAIN_SOURCE = 'default';
+    writePostgresConfig(databaseUrl);
+    const runtimeDir = resolveIpcRuntimeDirForConfig(
+      { engine: 'postgres', database_url: databaseUrl },
+      'default',
+      'traecli',
+    )!;
+    const seen: TurnContextRequest[] = [];
+    await startServer({ dataDir: runtimeDir, blockText: 'CTX: rollout works', onRequest: (req) => { seen.push(req); } });
+    const sessionsRoot = join(shortHome, 'sessions');
+    const day = join(sessionsRoot, '2026', '08', '17');
+    mkdirSync(day, { recursive: true });
+    const transcript = join(day, 'rollout-test.jsonl');
+    copyFileSync(TRAECLI_FIXTURE, transcript);
+    const out = collectStdout();
+    await runHook(['user-prompt', '--harness', 'traecli'], {
+      ...out.io,
+      stdin: JSON.stringify({
+        prompt: 'Tell me about Alice Example',
+        transcript_path: transcript,
+      }),
+      transcriptRoot: sessionsRoot,
+    });
+    expect(out.get()).toContain('CTX: rollout works');
+    expect(seen[0]?.window).toEqual([
+      { role: 'user', text: 'What did alice-example decide?' },
+      { role: 'assistant', text: 'alice-example chose the blue launch plan.' },
+      { role: 'user', text: 'What about widget-co?' },
+      { role: 'assistant', text: 'widget-co launches Thursday.' },
+      { role: 'user', text: 'Tell me about Alice Example' },
+    ]);
+    expect(seen[0]?.priorContextText).toContain('companies/widget-co');
+    expect(seen[0]?.priorContextText).not.toContain('companies/foreign');
+    expect((await lastHeartbeat())?.outcome).toBe('ok');
+    rmSync(shortHome, { recursive: true, force: true });
+  });
+
+  test('TraeCLI does not append the current prompt twice when rollout already contains it', async () => {
+    const shortHome = mkdtempSync('/tmp/gb-hk-td-');
+    process.env.GBRAIN_HOME = shortHome;
+    const databaseUrl = 'postgresql://example.invalid/brain-dedupe';
+    process.env.GBRAIN_SOURCE = 'default';
+    writePostgresConfig(databaseUrl);
+    const runtimeDir = resolveIpcRuntimeDirForConfig(
+      { engine: 'postgres', database_url: databaseUrl }, 'default', 'traecli',
+    )!;
+    const seen: TurnContextRequest[] = [];
+    await startServer({ dataDir: runtimeDir, blockText: 'ok', onRequest: (req) => { seen.push(req); } });
+    const sessionsRoot = join(shortHome, 'sessions');
+    mkdirSync(sessionsRoot, { recursive: true });
+    const transcript = join(sessionsRoot, 'rollout-current.jsonl');
+    writeFileSync(transcript, JSON.stringify({
+      type: 'event_msg', payload: { type: 'user_message', message: 'same prompt' },
+    }) + '\n');
+    const out = collectStdout();
+    await runHook(['user-prompt', '--harness', 'traecli'], {
+      ...out.io,
+      stdin: JSON.stringify({ prompt: 'same prompt', transcript_path: transcript }),
+      transcriptRoot: sessionsRoot,
+    });
+    expect(seen[0]?.window).toEqual([{ role: 'user', text: 'same prompt' }]);
+    rmSync(shortHome, { recursive: true, force: true });
   });
 
   test('no stdin → degraded no_stdin, exit 0 empty', async () => {
@@ -288,6 +363,35 @@ describe('user-prompt', () => {
     const hb = await lastHeartbeat();
     expect(hb?.outcome).toBe('ok');
     expect(hb?.turns).toBe(1);
+  });
+
+  test('Postgres config reaches engine-uniform IPC and attributes TraeCLI', async () => {
+    // macOS caps unix-domain socket paths at 104 bytes. Keep this test's
+    // Postgres runtime root short; production's default ~/.gbrain is short
+    // too, while the test runner's tmpdir lives under /var/folders/... .
+    const shortHome = mkdtempSync('/tmp/gb-hk-pg-');
+    process.env.GBRAIN_HOME = shortHome;
+    const databaseUrl = 'postgresql://example.invalid/gbrain-hook-test';
+    process.env.GBRAIN_SOURCE = 'default';
+    writePostgresConfig(databaseUrl);
+    const runtimeDir = resolveIpcRuntimeDirForConfig(
+      { engine: 'postgres', database_url: databaseUrl },
+      'default',
+      'traecli',
+    );
+    expect(runtimeDir).not.toBeNull();
+    const seen: TurnContextRequest[] = [];
+    await startServer({ dataDir: runtimeDir!, blockText: 'CTX: postgres memory', onRequest: (r) => { seen.push(r); } });
+    const out = collectStdout();
+    await runHook(['user-prompt', '--harness', 'traecli'], {
+      ...out.io,
+      stdin: JSON.stringify({ prompt: 'what do I remember?', session_id: 'trae-session' }),
+    });
+    expect(JSON.parse(out.get()).hookSpecificOutput.additionalContext).toBe('CTX: postgres memory');
+    expect(seen[0]?.channel).toBe('traecli');
+    expect(seen[0]?.window).toEqual([{ role: 'user', text: 'what do I remember?' }]);
+    expect((await lastHeartbeat())?.outcome).toBe('ok');
+    rmSync(shortHome, { recursive: true, force: true });
   });
 
   test('window = last 4 transcript turns + the current prompt', async () => {
@@ -403,13 +507,15 @@ describe('user-prompt', () => {
     expect(seen[2].channel).toBe('claude-code'); // fail-open to the default
   });
 
-  test('hook ∈ STARTUP_HOOK_SKIP_COMMANDS (source grep — maybeEmitUpdateMarker no-ops under NODE_ENV=test, so no runtime test can pin this)', () => {
+  test('hook fast path bypasses the full CLI startup/update graph', () => {
     const cliSrc = readFileSync(join(import.meta.dir, '..', 'src', 'cli.ts'), 'utf8');
-    const m = cliSrc.match(/const STARTUP_HOOK_SKIP_COMMANDS = new Set\(\[[\s\S]*?\]\);/);
-    expect(m).not.toBeNull();
-    // user-prompt fires once per user PROMPT: a stale update cache would
-    // otherwise spawn a detached check-update child per prompt.
-    expect(m![0]).toContain("'hook'");
+    expect(cliSrc).toContain("await import('./commands/hook.ts')");
+    expect(cliSrc).not.toContain('maybeEmitUpdateMarker');
+  });
+
+  test('CLI hook dispatch exits explicitly after the one-shot hook completes', () => {
+    const cliSrc = readFileSync(join(import.meta.dir, '..', 'src', 'cli.ts'), 'utf8');
+    expect(cliSrc).toContain('process.exit(await runHook(rest.slice(1)))');
   });
 
   test('confinement rejection aborts: heartbeat + exit 0 empty [S3#8]', async () => {
@@ -1217,7 +1323,7 @@ describe('user-prompt push-failure banner [D5]', () => {
     const root = bannerRoot();
     failingStatus(root);
     const out = collectStdout();
-    // No config at all → degraded no_pglite_path; the banner must still land.
+    // No config at all → degraded no_ipc_path; the banner must still land.
     expect(await runHook(['user-prompt'], { ...out.io, stdin: JSON.stringify({ prompt: 'hi' }) })).toBe(0);
     const payload = JSON.parse(out.get()) as {
       hookSpecificOutput?: { additionalContext?: string };
